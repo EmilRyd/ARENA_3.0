@@ -9,7 +9,6 @@ if str(exercises_dir) not in sys.path:
     sys.path.append(str(exercises_dir))
 
 
-
 def test_layer_norm_epsilon(layer_norm, cache):
     import part1_transformer_from_scratch.solutions as solutions
     cfg = solutions.Config(layer_norm_eps=0.1)

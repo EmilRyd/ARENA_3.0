@@ -1,0 +1,124 @@
+# %% EXERCISE - Embed
+
+class Embed(nn.Module):
+    def __init__(self, cfg: Config):
+        super().__init__()
+        self.cfg = cfg
+        self.W_E = nn.Parameter(t.empty((cfg.d_vocab, cfg.d_model)))
+        nn.init.normal_(self.W_E, std=self.cfg.init_range)
+
+    def forward(
+        self, tokens: Int[Tensor, "batch position"]
+    ) -> Float[Tensor, "batch position d_model"]:
+        return self.W_E[tokens]
+   
+
+
+rand_int_test(Embed, [2, 4])
+load_gpt2_test(Embed, reference_gpt2.embed, tokens)
+# %%
+class PosEmbed(nn.Module):
+    def __init__(self, cfg: Config):
+        super().__init__()
+        self.cfg = cfg
+        self.W_pos = nn.Parameter(t.empty((cfg.n_ctx, cfg.d_model)))
+        nn.init.normal_(self.W_pos, std=self.cfg.init_range)
+
+    def forward(
+        self, tokens: Int[Tensor, "batch position"]
+    ) -> Float[Tensor, "batch position d_model"]:
+       batch, seq_length = (tokens.shape)
+       indicies = t.arange(seq_length, device=tokens.device)
+       embeds = self.W_pos[indicies]
+       embeds = einops.repeat(embeds, "seq d -> b seq d", b=batch)
+       return embeds
+
+rand_int_test(PosEmbed, [2, 4])
+load_gpt2_test(PosEmbed, reference_gpt2.pos_embed, tokens)
+# %%
+class Attention(nn.Module):
+    IGNORE: Float[Tensor, ""]
+
+    def __init__(self, cfg: Config):
+        super().__init__()
+        self.cfg = cfg
+        self.register_buffer("IGNORE", t.tensor(float("-inf"), dtype=t.float32, device=device))
+
+    def apply_causal_mask(
+        self,
+        attn_scores: Float[Tensor, "batch n_heads query_pos key_pos"],
+    ) -> Float[Tensor, "batch n_heads query_pos key_pos"]:
+        """
+        Applies a causal mask to attention scores, and returns masked scores.
+        """
+        mask_bool = t.ones_like(attn_scores)
+        mask = t.triu(mask_bool, diagonal = 1).bool()
+        masked = attn_scores.masked_fill(mask, float("-inf"))
+        return masked
+        
+
+
+tests.test_causal_mask(Attention.apply_causal_mask)
+# %%
+
+
+# %%
+class Attention(nn.Module):
+    IGNORE: Float[Tensor, ""]
+
+    def __init__(self, cfg: Config):
+        super().__init__()
+        self.cfg = cfg
+        self.W_Q = nn.Parameter(t.empty((cfg.n_heads, cfg.d_model, cfg.d_head)))
+        self.W_K = nn.Parameter(t.empty((cfg.n_heads, cfg.d_model, cfg.d_head)))
+        self.W_V = nn.Parameter(t.empty((cfg.n_heads, cfg.d_model, cfg.d_head)))
+        self.W_O = nn.Parameter(t.empty((cfg.n_heads, cfg.d_head, cfg.d_model)))
+        self.b_Q = nn.Parameter(t.zeros((cfg.n_heads, cfg.d_head)))
+        self.b_K = nn.Parameter(t.zeros((cfg.n_heads, cfg.d_head)))
+        self.b_V = nn.Parameter(t.zeros((cfg.n_heads, cfg.d_head)))
+        self.b_O = nn.Parameter(t.zeros((cfg.d_model)))
+        nn.init.normal_(self.W_Q, std=self.cfg.init_range)
+        nn.init.normal_(self.W_K, std=self.cfg.init_range)
+        nn.init.normal_(self.W_V, std=self.cfg.init_range)
+        nn.init.normal_(self.W_O, std=self.cfg.init_range)
+        self.register_buffer("IGNORE", t.tensor(float("-inf"), dtype=t.float32, device=device))
+
+    def forward(
+        self, normalized_resid_pre: Float[Tensor, "batch posn d_model"]
+    ) -> Float[Tensor, "batch posn d_model"]:
+        # 1. Calculate Q, K, V
+        # Use einsum to handle the multi-head projection
+        query = t.einsum("b s e, n e h -> b s n h", normalized_resid_pre, self.W_Q) + self.b_Q
+        key = t.einsum("b s e, n e h -> b s n h", normalized_resid_pre, self.W_K) + self.b_K
+        value = t.einsum("b s e, n e h -> b s n h", normalized_resid_pre, self.W_V) + self.b_V
+
+        # 2. Attention Scores (Q * K^T) / scale
+        attn_scores = t.einsum("b q n h, b k n h -> b n q k", query, key)
+        attn_scores = attn_scores / (self.cfg.d_head ** 0.5)
+        
+        # 3. Mask
+        attn_scores = self.apply_causal_mask(attn_scores)
+        
+        # 4. Softmax
+        attn_probs = attn_scores.softmax(dim=-1)
+
+        # 5. Mix Values (Weighted Sum)
+        z = t.einsum("b n q k, b k n h -> b q n h", attn_probs, value)
+
+        # 6. Output Projection
+        result = t.einsum("b q n h, n h e -> b q e", z, self.W_O) + self.b_O
+
+        return result
+
+    def apply_causal_mask(
+        self, attn_scores: Float[Tensor, "batch n_heads query_pos key_pos"]
+    ) -> Float[Tensor, "batch n_heads query_pos key_pos"]:
+        q_len = attn_scores.shape[-2]
+        k_len = attn_scores.shape[-1]
+        mask = t.triu(t.ones((q_len, k_len), device=attn_scores.device), diagonal=1).bool()
+        return attn_scores.masked_fill(mask, self.IGNORE)
+
+
+tests.test_causal_mask(Attention.apply_causal_mask)
+rand_float_test(Attention, [2, 4, 768])
+load_gpt2_test(Attention, reference_gpt2.blocks[0].attn, cache["normalized", 0, "ln1"])
